@@ -1448,3 +1448,31 @@ test('Issue #250: autoSwitchQuotaGroup defaults to any, validates any|active|gem
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('betaSidebarTitlePrompt validates length, control chars, and non-portable export/import', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-settings-title-prompt-'));
+  try {
+    const store = createSettingsStore(dir);
+    assert.equal(store.get().betaSidebarTitlePrompt, '');
+    const saved = store.set({ betaSidebarTitlePrompt: '  Keep titles under 12 words.\nPreserve repo names.  ' });
+    assert.equal(saved.betaSidebarTitlePrompt, 'Keep titles under 12 words.\nPreserve repo names.');
+    for (const bad of [
+      { betaSidebarTitlePrompt: 'a'.repeat(601) },
+      { betaSidebarTitlePrompt: 'bad\u0000prompt' },
+      { betaSidebarTitlePrompt: 123 }
+    ]) {
+      assert.throws(() => store.set(bad), /设置/);
+    }
+    const exported = exportSettingsPayload(store.get(), { pluginVersion: '2.19.13' });
+    assert.equal(Object.hasOwn(exported.settings, 'betaSidebarTitlePrompt'), false);
+    const imported = sanitizeImportedSettings({
+      format: SETTINGS_EXPORT_FORMAT,
+      schemaVersion: SETTINGS_EXPORT_SCHEMA_VERSION,
+      settings: { betaSidebarTitlePrompt: 'custom rule', compact: false }
+    });
+    assert.deepEqual(imported.patch, { compact: false });
+    assert.deepEqual(imported.skippedKeys, ['betaSidebarTitlePrompt']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -862,3 +862,103 @@ test('auto-commit trajectories have no title eligible for translation', () => {
   assert.equal(extractConversationTitle({ conversation: { metadata: { trajectoryType: 23 }, annotations } }), '');
   assert.equal(extractConversationTitle({ trajectoryType: 22, annotations }), annotations.title);
 });
+
+test('custom title prompt enables same-language rewrite, uses 2048 budget, and supports manual retitleConversation', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-title-prompt-'));
+  try {
+    assert.equal(shouldSkipConversationTitle('这是一段很长的中文自动生成会话标题', 'zh-CN'), true);
+    assert.equal(shouldSkipConversationTitle('这是一段很长的中文自动生成会话标题', 'zh-CN', { allowTargetLangRewrite: true }), false);
+    assert.equal(shouldSkipConversationTitle('New Conversation', 'zh-CN', { allowTargetLangRewrite: true }), true);
+    assert.equal(shouldSkipConversationTitle('https://example.com/a', 'zh-CN', { allowTargetLangRewrite: true }), true);
+    assert.equal(sanitizeTranslatedTitle('「短标题。」', '原始标题', { stripTrailingPeriod: true }), '短标题');
+    assert.equal(sanitizeTranslatedTitle('短标题。', '原始标题。', { stripTrailingPeriod: true }), '短标题。');
+
+    const aiPayloads = [];
+    const aiTranslator = createThinkingTranslator({
+      dataDir: null,
+      fetcher: async (_url, init) => {
+        const body = JSON.parse(String(init?.body || '{}'));
+        aiPayloads.push(body);
+        const userText = body.messages.find(m => m.role === 'user')?.content || '';
+        const out = userText.includes('重构') ? '后端｜限额统计重构。' : '前端｜侧栏样式微调';
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({ choices: [{ message: { content: out }, finish_reason: 'stop' }] });
+          }
+        };
+      }
+    });
+
+    const t0 = Date.parse('2026-12-03T10:00:00Z');
+    const createdIso = '2026-12-03T10:05:00Z';
+    const convs = new Map([
+      ['conv-zh', { id: 'conv-zh', metadata: { createTime: createdIso }, annotations: { title: '' }, state: { summary: '帮我把后端的限额统计模块重构一下' } }],
+      ['conv-en', { id: 'conv-en', metadata: { createTime: createdIso }, annotations: { title: '' }, state: { summary: 'Tweak sidebar CSS spacing' } }],
+      ['conv-pin', { id: 'conv-pin', metadata: { createTime: createdIso }, annotations: { title: '置顶长标题不动', pinned: true } }]
+    ]);
+    const fetcher = async (url, init) => {
+      const body = JSON.parse(String(init?.body || '{}'));
+      if (String(url).endsWith('/ListConversations')) {
+        return { ok: true, status: 200, async json() { return { conversations: [...convs.values()] }; } };
+      }
+      if (String(url).endsWith('/GetConversation')) {
+        return { ok: true, status: 200, async json() { return { conversation: convs.get(body.conversationId) }; } };
+      }
+      if (String(url).endsWith('/UpdateConversation')) {
+        const existing = convs.get(body.conversationId);
+        if (existing) existing.annotations = { ...existing.annotations, ...body.annotations };
+        return { ok: true, status: 200, async json() { return { ok: true }; } };
+      }
+      return { ok: false, status: 404, async json() { return {}; } };
+    };
+
+    let currentSettings = {
+      enabled: true,
+      language: 'en',
+      betaSidebarTitleTranslate: true,
+      betaSidebarTitleTranslateSince: t0,
+      betaThinkingEngine: 'ai',
+      betaAiModel: 'local::custom-gateway-model',
+      betaSidebarTitlePrompt: 'Format as Category｜Topic in Chinese without period'
+    };
+
+    const renamer = createConversationTitleAutoRenamer({
+      dataDir: dir,
+      env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:42000', ANTIGRAVITY_CSRF_TOKEN: 'tok-prompt' },
+      getSettings: () => currentSettings,
+      translator: aiTranslator,
+      resolveModelConfig: () => ({ ok: true, protocol: 'openai', baseUrl: 'https://api.example.com/v1', model: 'custom-gateway-model', apiKey: 'sk-test' }),
+      fetcher,
+      pollIntervalMs: 0,
+      now: () => t0 + 10_000
+    });
+
+    const first = await renamer.pollOnce();
+    assert.equal(first.ok, true);
+    assert.equal(first.renamed, 2);
+    assert.equal(convs.get('conv-zh').annotations.title, '后端｜限额统计重构');
+    assert.equal(convs.get('conv-en').annotations.title, '前端｜侧栏样式微调');
+    assert.equal(convs.get('conv-pin').annotations.title, '置顶长标题不动');
+    assert.ok(aiPayloads.every(p => p.max_tokens === 2048));
+    assert.ok(aiPayloads.every(p => p.messages[0].content.includes('Custom title rules: Format as Category｜Topic')));
+
+    const second = await renamer.pollOnce();
+    assert.equal(second.ok, true);
+    assert.equal(second.renamed, 0);
+
+    // Manual retitle uses summary fallback even after annotations.title was changed
+    convs.get('conv-zh').annotations.title = '临时短名';
+    const manual = await renamer.retitleConversation('conv-zh');
+    assert.equal(manual.ok, true);
+    assert.equal(manual.unchanged, false);
+    assert.equal(manual.title, '后端｜限额统计重构');
+
+    const missing = await renamer.retitleConversation('');
+    assert.equal(missing.ok, false);
+    assert.equal(missing.code, 'no-conversation');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
